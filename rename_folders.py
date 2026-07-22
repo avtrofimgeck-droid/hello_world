@@ -2,7 +2,18 @@ import os
 import tkinter as tk
 from tkinter import filedialog, scrolledtext, messagebox
 import threading
-import unicodedata  # для нормализации диакритики
+import ctypes
+from functools import cmp_to_key
+
+# Загружаем shlwapi.dll и получаем функцию StrCmpLogicalW
+shlwapi = ctypes.windll.shlwapi
+StrCmpLogicalW = shlwapi.StrCmpLogicalW
+StrCmpLogicalW.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p)
+StrCmpLogicalW.restype = ctypes.c_int
+
+def cmp_logical(s1, s2):
+    return StrCmpLogicalW(s1, s2)
+
 
 class FoldersRenamerApp:
     def __init__(self, root):
@@ -95,25 +106,28 @@ class FoldersRenamerApp:
             self.log("Лог пуст, нечего копировать.")
 
     def get_first_three(self, filename):
-        """Возвращает первые три буквы/цифры из имени файла (без расширения),
-        игнорируя все прочие символы. Результат в нижнем регистре."""
-        base = os.path.splitext(filename)[0]
-        filtered = ''.join(ch for ch in base if ch.isalnum())
+        """
+        Извлекает код из имени файла (без расширения):
+        - берётся первая часть до первого пробела (если пробел есть),
+        - из неё удаляются все не-буквенно-цифровые символы,
+        - берутся первые три символа (или все, если меньше трёх),
+        - результат приводится к нижнему регистру.
+        """
+        base = os.path.splitext(filename)[0]          # имя без расширения
+        # Если есть пробел, берём только часть до него (первая лексема)
+        if ' ' in base:
+            first_token = base.split(' ')[0]
+        else:
+            first_token = base
+        # Удаляем всё, кроме букв и цифр
+        filtered = ''.join(ch for ch in first_token if ch.isalnum())
+        # Берём первые три (или все, если меньше)
         part = filtered[:3] if len(filtered) >= 3 else filtered
-        return part.lower()
-
-    def normalize_sort_key(self, s):
-        """
-        Нормализует строку для сортировки, удаляя все диакритические знаки
-        и приводя к нижнему регистру. Также заменяет ß на ss.
-        """
-        # Заменяем ß на ss (для немецкого)
-        s = s.replace('ß', 'ss').replace('ẞ', 'SS')
-        # Раскладываем символы на базовые + диакритику (NFKD)
-        nfkd = unicodedata.normalize('NFKD', s)
-        # Убираем все комбинирующие символы (диакритику)
-        without_diacritics = ''.join(c for c in nfkd if not unicodedata.combining(c))
-        return without_diacritics.lower()
+        result = part.lower()
+        # ---- ОТЛАДОЧНЫЙ ВЫВОД ----
+        self.log(f"   [get_first_three] '{filename}' -> основа: '{base}', токен: '{first_token}', отфильтровано: '{filtered}', результат: '{result}'")
+        # -------------------------
+        return result
 
     def generate_new_name(self, idx, first_file, last_file, empty):
         number = f"{idx:03d}"
@@ -137,10 +151,10 @@ class FoldersRenamerApp:
                     folder_info.append((folder, None, None, True))
                     self.log(f"Папка {folder} пуста, будет помечена как (---)")
                 else:
-                    # Сортировка с учётом диакритики (нормализация)
-                    files_sorted = sorted(files, key=lambda f: (self.normalize_sort_key(f), f))
+                    # Сортировка файлов по логике Windows (StrCmpLogicalW)
+                    files_sorted = sorted(files, key=cmp_to_key(cmp_logical))
                     self.log(f"📂 Папка: {folder}")
-                    self.log(f"   Список файлов (отсортирован с нормализацией): {files_sorted}")
+                    self.log(f"   Список файлов (сортировка Windows): {files_sorted}")
                     first_file = files_sorted[0]
                     last_file = files_sorted[-1]
                     self.log(f"   Первый: '{first_file}' → код: '{self.get_first_three(first_file)}'")
@@ -150,8 +164,17 @@ class FoldersRenamerApp:
                 self.log(f"Ошибка при чтении папки {folder}: {e}")
                 return None
 
-        # Сортировка папок по первому файлу (также с нормализацией)
-        folder_info.sort(key=lambda x: (x[3], self.normalize_sort_key(x[1] if x[1] is not None else "zzzzzzzzzz")))
+        # Сортировка папок по первому файлу (также через StrCmpLogicalW)
+        def folder_cmp(item1, item2):
+            if item1[3] and not item2[3]:
+                return 1
+            if not item1[3] and item2[3]:
+                return -1
+            name1 = item1[1] if item1[1] is not None else "zzzzzzzzzz"
+            name2 = item2[1] if item2[1] is not None else "zzzzzzzzzz"
+            return cmp_logical(name1, name2)
+
+        folder_info = sorted(folder_info, key=cmp_to_key(folder_cmp))
 
         new_names = []
         for idx, (folder, first_file, last_file, empty) in enumerate(folder_info, start=1):
@@ -173,7 +196,7 @@ class FoldersRenamerApp:
             self.log("Нет папок для переименования.")
             return None
 
-        # Разрешение конфликтов (без изменений)
+        # Разрешение конфликтов имён
         base_name_to_indices = {}
         for i, (old, base, new) in enumerate(new_names):
             base_name_to_indices.setdefault(base, []).append(i)
@@ -288,9 +311,10 @@ class FoldersRenamerApp:
                 self.listbox.insert(tk.END, f)
             self.log("Список обновлён новыми именами папок.")
 
+
 def main():
     root = tk.Tk()
-    app = RenameApp(root)
+    app = FoldersRenamerApp(root)
     root.mainloop()
 
 if __name__ == "__main__":
